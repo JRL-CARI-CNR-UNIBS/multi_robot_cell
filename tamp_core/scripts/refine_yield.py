@@ -370,8 +370,10 @@ def cmd_splice(args) -> int:
             if tr is None or not tr["planned"]:
                 continue
             pos = np.asarray(tr["positions"], dtype=float)
+            # Start exactly at the verified parking pose of the previous task.
+            pos[0] = np.asarray(trs[(r, i)]["positions"][o], dtype=float)
             old = (len(trs[(r, i)]["positions"]) - 1 - o) + n
-            new = len(pos) - 2
+            new = len(pos) - 1
             if new >= old:
                 continue                       # not actually a shortcut
             # The transit must be clear of everything that can run WHILE it runs -- the
@@ -380,7 +382,7 @@ def cmd_splice(args) -> int:
             # them would reject motions that are provably never concurrent.
             lo, hi = win.lo(i, o), win.hi(j, n)
             pk = cl.pack_spheres(
-                cl.engines[r].traj_spheres(r, tr["positions"], [0] * len(pos),
+                cl.engines[r].traj_spheres(r, pos.tolist(), [0] * len(pos),
                                            trs[(r, j)]["object"]), side)
             ag = Against(cl, side, pk, others)
             touched = [a for a in range(len(pos)) if ag.hits(a, lo, hi)]
@@ -390,7 +392,9 @@ def cmd_splice(args) -> int:
                 continue
             keep_tail[(r, i)] = o
             keep_head[(r, j)] = n
-            prepend[(r, j)] = pos[1:-1].tolist()   # endpoints duplicate the samples joined
+            # Keep o as this task's initial waiting pose.
+            # n is already included in the original suffix.
+            prepend[(r, j)] = pos[:-1].tolist()
             print(f"  {r}: {i} -> {j}: rung {rank} accepted -- {old} slots of commute "
                   f"replaced by {new}, saving {old - new} "
                   f"(checked against {other} nodes {lo}..{hi})")

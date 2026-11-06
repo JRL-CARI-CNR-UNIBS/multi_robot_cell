@@ -2107,6 +2107,10 @@ private:
       for (const auto & [joint, value] : r.home) {
         state.setJointPositions(joint, &value);
       }
+      // Fingers (when modelled) start OPEN, not at the URDF default: a copy of this state
+      // taken before `setObjectState` (the sample check in `validate`) must see the same
+      // fingers the planner did. On the 2F-140 the default 0 is wider than `gripper_open`.
+      setFingers(state, r, false);
     }
     // A HELD process (`hold`) runs while its handler holds the part at the place pose: the
     // handler stands there in this world, so every sample of the process is validated
@@ -2543,6 +2547,20 @@ private:
     return out;
   }
 
+  // Diagnostics only: report exact bound violations without changing robot states.
+  void reportBounds(const RobotCfg & robot, const moveit::core::RobotState & state,
+    const std::string & context) const
+  {
+    for (const auto & name : model_->getJointModelGroup(robot.planning_group)->getVariableNames()) {
+      const auto & b = model_->getVariableBounds(name);
+      const double q = state.getVariablePosition(name);
+      if (!b.position_bounded_ || (q >= b.min_position_ && q <= b.max_position_)) {continue;}
+      const double excess = q < b.min_position_ ? b.min_position_ - q : q - b.max_position_;
+      RCLCPP_WARN(log_, "BOUND_DIAG %s %s: %s=%.17g limits=[%.17g, %.17g] excess=%.17g",
+        robot.name.c_str(), context.c_str(), name.c_str(), q, b.min_position_, b.max_position_, excess);
+    }
+  }
+
   /// Free-space plan between two joint configurations (OMPL).
   bool planJoint(
     const planning_scene::PlanningScenePtr & scene, const RobotCfg & robot,
@@ -2551,6 +2569,8 @@ private:
   {
     const auto * jmg = model_->getJointModelGroup(robot.planning_group);
 
+    reportBounds(robot, start, "ompl/" + mrct::phaseName(phase) + " start");
+    reportBounds(robot, goal, "ompl/" + mrct::phaseName(phase) + " goal");
     planning_interface::MotionPlanRequest req;
     req.group_name = robot.planning_group;
     req.planner_id = spec_.planning.planner_id;
@@ -2625,6 +2645,10 @@ private:
     std::vector<std::shared_ptr<moveit::core::RobotState>> path;
     if (!cartesianPath(scene, robot, start, delta, std::nullopt, acm, path)) {return false;}
 
+    for (std::size_t i = 0; i < path.size(); ++i) {
+      reportBounds(robot, *path[i], "cart/" + mrct::phaseName(phase) + "/" + motionName(delta) +
+        " raw sample " + std::to_string(i) + "/" + std::to_string(path.size() - 1));
+    }
     // CartesianInterpolator returns a geometric path with no timing. Time it on the
     // 7-DOF group, so the segment carries the same joint set as every other segment.
     robot_trajectory::RobotTrajectory rt(model_, full);
