@@ -53,6 +53,8 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iomanip>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -94,6 +96,7 @@
 #include <random_numbers/random_numbers.h>
 
 #include "multi_robot_cell_tamp/resample.hpp"
+#include "multi_robot_cell_tamp/vamp_bridge.hpp"
 
 // --------------------------------------------------------------------------- #
 // Seeded random numbers (`planning.deterministic`)
@@ -331,6 +334,38 @@ struct PlanningCfg
   // adapter rejects (error -2: the time-parameterised path left OMPL's validated one, at a
   // corner blend) is drawn again up to N times on that leg, instead of failing the attempt.
   int ompl_invalid_retries{0};
+
+  // ---- Free-space planner (2026-12-11). `free_space_planner: ompl` (default, every scene before
+  // it) plans the free legs with MoveIt/OMPL, exactly as before. `vamp`: VAMP's vectorised
+  // RRT-Connect on the robot's sphere model (src/vamp_bridge/, `planVamp`), then the same TOTG
+  // and, with `vamp_verify`, the fine FCL check of the re-timed leg OMPL's shortcuts get
+  // (`retimedFree`). Cartesian legs, IK and `validateSamples` are MoveIt/FCL either way. The ROS
+  // parameter `free_space_planner` (launch argument `planner`) overrides the scene's value.
+  std::string free_space_planner{"ompl"};
+  // Which legs VAMP does not plan go to OMPL. `retry` (default): every one, except that a leg
+  // RRT-Connect found NO PATH for goes to OMPL only on a retry of its pair (`plan_retries`): on
+  // `numbers` (2026-12-11) all 11 such legs failed in OMPL as well, each after its whole
+  // `planning_time`, while every leg the sphere model got wrong (start or goal in collision on
+  // the spheres, the exact check failing) OMPL then planned in a fraction of a second. A pair
+  // that only OMPL can plan is therefore still planned, one attempt later. `always`: every leg
+  // VAMP does not plan goes to OMPL at once. `never`: none does.
+  std::string vamp_fallback{"retry"};
+  // Check VAMP's re-timed leg on the exact geometry at the fine step before keeping it. The
+  // sphere model and the point clouds approximate the geometry, and the iiwa/UR modules carry no
+  // self-collision test, so this is what makes a VAMP leg as trustworthy as an OMPL one.
+  bool vamp_verify{true};
+  // Point clouds (meshes, the URDF's static links, the other robots): spacing of the surface
+  // samples, m, and the radius each point is inflated by (0: the spacing, which covers the
+  // surface between samples).
+  double vamp_point_spacing{0.01};
+  double vamp_point_radius{0.0};
+  // The carried object becomes spheres on a grid over its bounding box, cells at most this
+  // large, m.
+  double vamp_attach_cell{0.03};
+  // RRT-Connect: iteration cap and extension range (rad); simplification rounds (0: none).
+  int vamp_max_iterations{100000};
+  double vamp_range{2.0};
+  int vamp_simplify_iterations{5};
 };
 
 /// What a robot carries at its flange, which decides the tasks it may be given.
@@ -395,6 +430,10 @@ struct RobotCfg
   double gripper_open{0.0};
   double gripper_close{0.0};
   bool has_gripper_values{false};
+  /// The VAMP robot module that plans this robot's free legs (`free_space_planner: vamp`).
+  /// Empty (default): every compiled module whose joints are the planning group's, and whose
+  /// end effector agrees with MoveIt's, is a candidate; the first that does is used.
+  std::string vamp_module;
 };
 
 /// Optional real geometry for an object or a fixture: an STL/DAE/OBJ file that assimp
@@ -771,6 +810,47 @@ TaskSpec loadTaskSpec(const std::string & path)
       "planning: ik_nearest and shortcut must be >= 0, shortcut_time and ik_nearest_timeout > 0, "
       "ik_rail_weight and ik_branch_penalty >= 0");
   }
+  // Free-space planner (see `PlanningCfg`): all optional.
+  //   free_space_planner: ompl | vamp    (ompl)
+  //   vamp_fallback: retry|always|never  which legs VAMP does not plan go to OMPL (retry)
+  //   vamp_verify: bool                  fine FCL check of the re-timed VAMP leg (true)
+  //   vamp_point_spacing: float          m between surface samples of clouds (0.01)
+  //   vamp_point_radius: float           m, radius of each cloud point (0: the spacing)
+  //   vamp_attach_cell: float            m, grid cell of the carried object's spheres (0.03)
+  //   vamp_max_iterations: int           RRT-Connect iteration cap (100000)
+  //   vamp_range: float                  RRT-Connect extension range, rad (2.0)
+  //   vamp_simplify_iterations: int      simplification rounds, 0 none (5)
+  s.planning.free_space_planner =
+    p["free_space_planner"] ? p["free_space_planner"].as<std::string>() : std::string{"ompl"};
+  s.planning.vamp_fallback = p["vamp_fallback"] ? p["vamp_fallback"].as<std::string>() : "retry";
+  s.planning.vamp_verify = p["vamp_verify"] ? p["vamp_verify"].as<bool>() : true;
+  s.planning.vamp_point_spacing =
+    p["vamp_point_spacing"] ? p["vamp_point_spacing"].as<double>() : 0.01;
+  s.planning.vamp_point_radius = p["vamp_point_radius"] ? p["vamp_point_radius"].as<double>() : 0.0;
+  s.planning.vamp_attach_cell = p["vamp_attach_cell"] ? p["vamp_attach_cell"].as<double>() : 0.03;
+  s.planning.vamp_max_iterations =
+    p["vamp_max_iterations"] ? p["vamp_max_iterations"].as<int>() : 100000;
+  s.planning.vamp_range = p["vamp_range"] ? p["vamp_range"].as<double>() : 2.0;
+  s.planning.vamp_simplify_iterations =
+    p["vamp_simplify_iterations"] ? p["vamp_simplify_iterations"].as<int>() : 5;
+  if (s.planning.vamp_fallback != "retry" && s.planning.vamp_fallback != "always" &&
+    s.planning.vamp_fallback != "never")
+  {
+    throw std::runtime_error(
+      "planning.vamp_fallback must be retry, always or never, got '" + s.planning.vamp_fallback + "'");
+  }
+  if (s.planning.free_space_planner != "ompl" && s.planning.free_space_planner != "vamp") {
+    throw std::runtime_error(
+      "planning.free_space_planner must be ompl or vamp, got '" + s.planning.free_space_planner + "'");
+  }
+  if (!(s.planning.vamp_point_spacing > 0.0) || s.planning.vamp_point_radius < 0.0 ||
+    !(s.planning.vamp_attach_cell > 0.0) || s.planning.vamp_max_iterations < 1 ||
+    !(s.planning.vamp_range > 0.0) || s.planning.vamp_simplify_iterations < 0)
+  {
+    throw std::runtime_error(
+      "planning: vamp_point_spacing, vamp_attach_cell and vamp_range must be > 0, "
+      "vamp_point_radius and vamp_simplify_iterations >= 0, vamp_max_iterations >= 1");
+  }
 
   s.base_frame = root["base_frame"].as<std::string>();
   s.support_surface = root["support_surface"]
@@ -785,6 +865,7 @@ TaskSpec loadTaskSpec(const std::string & path)
     r.ee_link = n["ee_link"].as<std::string>();
     r.attach_link = n["attach_link"].as<std::string>();
     for (const auto & l : n["touch_links"]) {r.touch_links.push_back(l.as<std::string>());}
+    if (n["vamp_module"]) {r.vamp_module = n["vamp_module"].as<std::string>();}
     for (const auto & j : n["home"]) {
       r.home[j.first.as<std::string>()] = j.second.as<double>();
     }
@@ -1339,6 +1420,248 @@ moveit_msgs::msg::CollisionObject makeObject(
 /// whose task provably ran already is at its PLACE pose, not its spawn. With slots
 /// the environment is assembled per SLOT and per OBJECT from this task-level
 /// relation, not per task: see `slotTable` and `sceneFor`.
+// --------------------------------------------------------------------------- #
+// Geometry for the VAMP free-space planner (`planVamp`)
+// --------------------------------------------------------------------------- #
+namespace vb = multi_robot_cell_tamp::vamp_bridge;
+
+vb::Point toPoint(const Eigen::Vector3d & v)
+{
+  return {static_cast<float>(v.x()), static_cast<float>(v.y()), static_cast<float>(v.z())};
+}
+
+/// The axis-aligned bounding box of `shape` in its own frame. False for a shape without one
+/// (a plane, an octree).
+bool shapeAabb(const shapes::Shape & shape, Eigen::Vector3d & lo, Eigen::Vector3d & hi)
+{
+  switch (shape.type) {
+    case shapes::BOX: {
+        const auto & b = static_cast<const shapes::Box &>(shape);
+        hi = 0.5 * Eigen::Vector3d(b.size[0], b.size[1], b.size[2]);
+        lo = -hi;
+        return true;
+      }
+    case shapes::CYLINDER: {
+        const auto & c = static_cast<const shapes::Cylinder &>(shape);
+        hi = Eigen::Vector3d(c.radius, c.radius, 0.5 * c.length);
+        lo = -hi;
+        return true;
+      }
+    case shapes::CONE: {
+        const auto & c = static_cast<const shapes::Cone &>(shape);
+        hi = Eigen::Vector3d(c.radius, c.radius, 0.5 * c.length);
+        lo = -hi;
+        return true;
+      }
+    case shapes::SPHERE: {
+        const auto & s = static_cast<const shapes::Sphere &>(shape);
+        hi = Eigen::Vector3d::Constant(s.radius);
+        lo = -hi;
+        return true;
+      }
+    case shapes::MESH: {
+        const auto & m = static_cast<const shapes::Mesh &>(shape);
+        if (m.vertex_count == 0) {return false;}
+        lo = Eigen::Vector3d::Constant(std::numeric_limits<double>::infinity());
+        hi = -lo;
+        for (unsigned int i = 0; i < m.vertex_count; ++i) {
+          const Eigen::Vector3d v(m.vertices[3 * i], m.vertices[3 * i + 1], m.vertices[3 * i + 2]);
+          lo = lo.cwiseMin(v);
+          hi = hi.cwiseMax(v);
+        }
+        return true;
+      }
+    default:
+      return false;
+  }
+}
+
+/// Points on the surface of the box [lo, hi], no two neighbours more than `step` apart.
+void boxSurfacePoints(
+  const Eigen::Vector3d & lo, const Eigen::Vector3d & hi, double step,
+  std::vector<Eigen::Vector3d> & out)
+{
+  for (int a = 0; a < 3; ++a) {
+    const int b = (a + 1) % 3, c = (a + 2) % 3;
+    const int nb = std::max(1, static_cast<int>(std::ceil((hi[b] - lo[b]) / step)));
+    const int nc = std::max(1, static_cast<int>(std::ceil((hi[c] - lo[c]) / step)));
+    for (const double fa : {lo[a], hi[a]}) {
+      for (int i = 0; i <= nb; ++i) {
+        for (int j = 0; j <= nc; ++j) {
+          Eigen::Vector3d p;
+          p[a] = fa;
+          p[b] = lo[b] + (hi[b] - lo[b]) * i / nb;
+          p[c] = lo[c] + (hi[c] - lo[c]) * j / nc;
+          out.push_back(p);
+        }
+      }
+    }
+  }
+}
+
+/// Points on the surface of `shape`, in its own frame, no two neighbours more than `step`
+/// apart. A cone is sampled as its bounding box (conservative). False: not sampled.
+bool surfacePoints(const shapes::Shape & shape, double step, std::vector<Eigen::Vector3d> & out)
+{
+  switch (shape.type) {
+    case shapes::MESH: {
+        const auto & m = static_cast<const shapes::Mesh &>(shape);
+        auto v = [&](unsigned int k) {
+            return Eigen::Vector3d(m.vertices[3 * k], m.vertices[3 * k + 1], m.vertices[3 * k + 2]);
+          };
+        for (unsigned int t = 0; t < m.triangle_count; ++t) {
+          const Eigen::Vector3d a = v(m.triangles[3 * t]), b = v(m.triangles[3 * t + 1]),
+            c = v(m.triangles[3 * t + 2]);
+          const double longest = std::max({(b - a).norm(), (c - b).norm(), (a - c).norm()});
+          const int n = std::max(1, static_cast<int>(std::ceil(longest / step)));
+          for (int i = 0; i <= n; ++i) {
+            for (int j = 0; i + j <= n; ++j) {
+              out.push_back(a + (b - a) * (static_cast<double>(i) / n) + (c - a) * (static_cast<double>(j) / n));
+            }
+          }
+        }
+        return m.triangle_count > 0;
+      }
+    case shapes::CYLINDER: {
+        const auto & c = static_cast<const shapes::Cylinder &>(shape);
+        const double h = 0.5 * c.length;
+        const int nr = std::max(1, static_cast<int>(std::ceil(c.radius / step)));
+        const int nz = std::max(1, static_cast<int>(std::ceil(c.length / step)));
+        for (int k = 0; k <= nr; ++k) {
+          const double r = c.radius * k / nr;
+          const int nt = std::max(1, static_cast<int>(std::ceil(2.0 * M_PI * r / step)));
+          for (int t = 0; t < nt; ++t) {
+            const double th = 2.0 * M_PI * t / nt;
+            for (const double z : {-h, h}) {out.emplace_back(r * std::cos(th), r * std::sin(th), z);}
+            if (k == nr) {
+              for (int i = 1; i < nz; ++i) {
+                out.emplace_back(r * std::cos(th), r * std::sin(th), -h + c.length * i / nz);
+              }
+            }
+          }
+        }
+        return true;
+      }
+    case shapes::SPHERE: {
+        const double R = static_cast<const shapes::Sphere &>(shape).radius;
+        const int nl = std::max(2, static_cast<int>(std::ceil(M_PI * R / step)));
+        for (int i = 0; i <= nl; ++i) {
+          const double ph = M_PI * i / nl;
+          const int nt = std::max(1, static_cast<int>(std::ceil(2.0 * M_PI * R * std::sin(ph) / step)));
+          for (int t = 0; t < nt; ++t) {
+            const double th = 2.0 * M_PI * t / nt;
+            out.emplace_back(R * std::sin(ph) * std::cos(th), R * std::sin(ph) * std::sin(th), R * std::cos(ph));
+          }
+        }
+        return true;
+      }
+    default: {
+        Eigen::Vector3d lo, hi;
+        if (!shapeAabb(shape, lo, hi)) {return false;}
+        boxSurfacePoints(lo, hi, step, out);
+        return true;
+      }
+  }
+}
+
+/// Spheres covering the box [lo, hi] (frame `T`): a grid of cells no larger than `cell`, one
+/// sphere through each cell's corners. Radii are kept within [r_min, r_max] -- the range the
+/// planner's point clouds answer -- by refining the grid.
+void coverBox(
+  const Eigen::Isometry3d & T, const Eigen::Vector3d & lo, const Eigen::Vector3d & hi,
+  double cell, double r_min, double r_max, std::vector<Eigen::Vector4d> & out)
+{
+  const Eigen::Vector3d len = (hi - lo).cwiseMax(1e-6);
+  for (;;) {
+    Eigen::Vector3i n;
+    Eigen::Vector3d d;
+    for (int k = 0; k < 3; ++k) {
+      n[k] = std::max(1, static_cast<int>(std::ceil(len[k] / cell)));
+      d[k] = len[k] / n[k];
+    }
+    const double r = 0.5 * d.norm();
+    if (r > r_max && cell > 1e-3) {
+      cell *= 0.5;
+      continue;
+    }
+    for (int i = 0; i < n[0]; ++i) {
+      for (int j = 0; j < n[1]; ++j) {
+        for (int k = 0; k < n[2]; ++k) {
+          const Eigen::Vector3d c = lo + Eigen::Vector3d((i + 0.5) * d[0], (j + 0.5) * d[1], (k + 0.5) * d[2]);
+          const Eigen::Vector3d w = T * c;
+          out.emplace_back(w.x(), w.y(), w.z(), std::max(r, r_min));
+        }
+      }
+    }
+    return;
+  }
+}
+
+/// Does the sphere (c, r) overlap the box of half extents `h` centred at the origin of its own
+/// frame (`c` in that frame)?
+bool sphereOverlapsBox(const Eigen::Vector3d & c, double r, const Eigen::Vector3d & h)
+{
+  const Eigen::Vector3d q = c.cwiseMax(-h).cwiseMin(h);
+  return (q - c).squaredNorm() < r * r;
+}
+
+/// What the VAMP world keeps between an obstacle and the robot spheres it is cut free of, m.
+constexpr double kClearance = 1e-3;
+
+/// A box obstacle that some FIXED spheres of the planning robot overlap (the table under a robot
+/// base: MoveIt's ACM allows that contact, VAMP has no ACM): move the ONE face that clears them
+/// all with the least material removed. False when no face clears them within `max_cut`, m.
+bool carveBox(
+  Eigen::Isometry3d & T, Eigen::Vector3d & h, const std::vector<Eigen::Vector4d> & fixed,
+  double max_cut)
+{
+  std::vector<Eigen::Vector4d> hits;   // local centre, radius
+  const Eigen::Isometry3d Ti = T.inverse();
+  for (const auto & s : fixed) {
+    const Eigen::Vector3d c = Ti * s.head<3>();
+    if (sphereOverlapsBox(c, s[3] + kClearance, h)) {hits.emplace_back(c.x(), c.y(), c.z(), s[3]);}
+  }
+  if (hits.empty()) {return true;}
+  int best_a = -1, best_s = 0;
+  double best_cut = std::numeric_limits<double>::infinity(), best_face = 0.0;
+  for (int a = 0; a < 3; ++a) {
+    for (const int sgn : {1, -1}) {
+      // the new face position along axis a (local), such that every hit sphere lies beyond it
+      // `kClearance` beyond the sphere: VAMP computes in float and counts a touch as a contact
+      double face = sgn * h[a];
+      for (const auto & s : hits) {
+        face = sgn > 0 ? std::min(face, s[a] - s[3] - kClearance) :
+          std::max(face, s[a] + s[3] + kClearance);
+      }
+      const double cut = sgn > 0 ? h[a] - face : face + h[a];
+      if (cut < best_cut && cut < 2.0 * h[a] - 1e-4) {
+        best_cut = cut;
+        best_a = a;
+        best_s = sgn;
+        best_face = face;
+      }
+    }
+  }
+  if (best_a < 0 || best_cut > max_cut) {return false;}
+  // the box now spans [-h, face] (or [face, h]) along best_a
+  const double lo = best_s > 0 ? -h[best_a] : best_face;
+  const double hi = best_s > 0 ? best_face : h[best_a];
+  Eigen::Vector3d shift = Eigen::Vector3d::Zero();
+  shift[best_a] = 0.5 * (lo + hi);
+  T = T * Eigen::Translation3d(shift);
+  h[best_a] = 0.5 * (hi - lo);
+  return true;
+}
+
+vb::Box toVampBox(const Eigen::Isometry3d & T, const Eigen::Vector3d & h)
+{
+  vb::Box b;
+  b.centre = toPoint(T.translation());
+  for (int k = 0; k < 3; ++k) {b.axes[static_cast<std::size_t>(k)] = toPoint(T.linear().col(k));}
+  b.half = toPoint(h);
+  return b;
+}
+
 std::map<std::string, std::set<std::string>> precedenceClosure(const TaskSpec & spec)
 {
   std::map<std::string, std::set<std::string>> before;
@@ -1500,6 +1823,21 @@ public:
       spec_.planning.model_fingers ? "; fingers modelled" : "");
 
     pipeline_ = std::make_shared<planning_pipeline::PlanningPipeline>(model_, node_, "ompl");
+    if (spec_.planning.free_space_planner == "vamp") {
+      std::string mods;
+      for (const auto & m : vb::availableModules()) {mods += (mods.empty() ? "" : ", ") + m;}
+      if (!vb::compiled()) {
+        RCLCPP_WARN(
+          log_, "free-space planner: vamp requested, but this build has no VAMP (run "
+          "tamp_core/vamp_codegen/fetch_vamp_sources.sh and rebuild): every leg goes to %s",
+          spec_.planning.vamp_fallback == "never" ? "nothing (vamp_fallback: never), planning fails" : "OMPL");
+      } else {
+        RCLCPP_INFO(
+          log_, "free-space planner: VAMP (modules: %s), OMPL fallback %s, exact check of each "
+          "leg %s", mods.empty() ? "none" : mods.c_str(), spec_.planning.vamp_fallback.c_str(),
+          spec_.planning.vamp_verify ? "on" : "off");
+      }
+    }
     if (spec_.planning.deterministic) {
       const bool ompl_seeded = seedOmpl(static_cast<std::uint32_t>(spec_.planning.seed));
       ik_rng_ = std::make_unique<random_numbers::RandomNumberGenerator>(
@@ -1926,6 +2264,7 @@ public:
       log_, "reach prefilter: %ld of %ld IK call(s) skipped as provably out of reach",
       ik_pruned_, ik_pruned_ + ik_called_);
     logPhase2();
+    logVamp();
     if (spec_.planning.deterministic) {
       RCLCPP_INFO(
         log_, "deterministic: %ld random_numbers generator(s) seeded, %u thread(s) besides the "
@@ -2067,6 +2406,7 @@ public:
 
     writeArtifact(out_path, artifact);
     logPhase2();
+    logVamp();
     RCLCPP_INFO(
       log_, "%s: %zu refined trajectories written to %s", all_ok ? "OK" : "INCOMPLETE",
       artifact.size(), out_path.c_str());
@@ -2141,6 +2481,7 @@ public:
     f << "  ]\n}\n";
     RCLCPP_INFO(log_, "OK: %zu of %zu candidate transits planned -> %s", planned,
                 artifact.size(), out_path.c_str());
+    logVamp();
     return true;
   }
 
@@ -3246,6 +3587,16 @@ private:
 
     if (spec_.planning.direct_first && planDirect(scene, robot, from, to, phase, out)) {return true;}
 
+    if (spec_.planning.free_space_planner == "vamp") {
+      if (planVamp(scene, robot, from, to, phase, out)) {return true;}
+      const auto & mode = spec_.planning.vamp_fallback;
+      if (mode == "never" || (mode == "retry" && vamp_last_fail_ == "no path" && leg_attempt_ < 2)) {
+        ++vamp_kept_from_ompl_;
+        return false;
+      }
+      ++vamp_to_ompl_;
+    }
+
     moveit::core::robotStateToRobotStateMsg(from, req.start_state);
     // deterministic: a goal of ZERO width. With the default (machine epsilon) MoveIt's goal
     // sampler, a thread racing the planner, finds goal states that differ in the last bit; how
@@ -3510,6 +3861,636 @@ private:
     ++direct_used_;
     logLegQuality(robot, phase, "direct", rt);
     return toSegment(rt, phase, out);
+  }
+
+  // ---- VAMP free-space planner (`free_space_planner: vamp`) ------------------------------ //
+  //
+  // A free leg is planned by VAMP's RRT-Connect on the robot module's spheres, in a world built
+  // from the leg's own scene and start state:
+  //   * the other robots: the spheres of their own VAMP module at their configuration (the
+  //     points of their link geometry when they have none);
+  //   * every other link with geometry -- the URDF's static links, the table: boxes stay boxes,
+  //     other shapes become surface points. MoveIt's ACM lets the robot's base and first link
+  //     touch what they stand on; VAMP has no ACM, so a box is carved free of the spheres that
+  //     only the robot's FIRST joint moves, swept over that joint's range (`carveBox`), and
+  //     points inside them are dropped. Cached per configuration of the other robots;
+  //   * world objects (fixtures, spawn/place stand-ins, the task's object at spawn or place):
+  //     boxes, cylinders and spheres as VAMP primitives, meshes as points; cached per pose;
+  //   * the object the robot carries: spheres over its bounding box, in the end-effector frame;
+  //   * anything the scene's ACM allows against every link of the robot is left out.
+  // The path is then timed by the same TOTG as every other leg and, with `vamp_verify`, checked
+  // on the exact geometry at the fine step (`retimedFree`). Any miss sends the leg to OMPL.
+
+  struct VampRobot
+  {
+    std::unique_ptr<vb::Planner> planner;
+    std::vector<int> var_index;               ///< MoveIt variable index of each module joint
+    const moveit::core::LinkModel * ee{nullptr};
+    std::vector<Eigen::Vector4d> fixed;       ///< spheres no joint of the group moves (centre, r)
+    /// `fixed`, plus the spheres only the group's first joint moves at every position of it: the
+    /// base and first link, which may touch what the robot stands on.
+    std::vector<Eigen::Vector4d> anchored;
+    std::string why;                          ///< empty: usable
+  };
+
+  /// Obstacles with a label each, for the diagnosis of a leg VAMP cannot start.
+  struct VampWorld
+  {
+    struct Part
+    {
+      std::shared_ptr<const vb::Cloud> cloud;
+      std::vector<vb::Point> points;
+      std::string label;
+    };
+    std::vector<vb::Box> boxes;
+    std::vector<std::string> box_label;
+    std::vector<vb::Cylinder> cylinders;
+    std::vector<std::string> cylinder_label;
+    std::vector<vb::Sphere> spheres;
+    std::vector<std::string> sphere_label;
+    std::vector<Part> clouds;
+    std::size_t carved{0};
+
+    void append(const VampWorld & o)
+    {
+      boxes.insert(boxes.end(), o.boxes.begin(), o.boxes.end());
+      box_label.insert(box_label.end(), o.box_label.begin(), o.box_label.end());
+      cylinders.insert(cylinders.end(), o.cylinders.begin(), o.cylinders.end());
+      cylinder_label.insert(cylinder_label.end(), o.cylinder_label.begin(), o.cylinder_label.end());
+      spheres.insert(spheres.end(), o.spheres.begin(), o.spheres.end());
+      sphere_label.insert(sphere_label.end(), o.sphere_label.begin(), o.sphere_label.end());
+      clouds.insert(clouds.end(), o.clouds.begin(), o.clouds.end());
+      carved += o.carved;
+    }
+    std::size_t points() const
+    {
+      std::size_t n = 0;
+      for (const auto & c : clouds) {n += c.points.size();}
+      return n;
+    }
+  };
+
+  /// MoveIt's allowed-collision answer for a pair, read conservatively: an explicit entry wins;
+  /// without one, both default entries must allow it.
+  static bool acmAllows(
+    const collision_detection::AllowedCollisionMatrix & acm, const std::string & a,
+    const std::string & b)
+  {
+    using collision_detection::AllowedCollision::ALWAYS;
+    collision_detection::AllowedCollision::Type t;
+    if (acm.getEntry(a, b, t)) {return t == ALWAYS;}
+    collision_detection::AllowedCollision::Type ta, tb;
+    const bool fa = acm.getDefaultEntry(a, ta), fb = acm.getDefaultEntry(b, tb);
+    if (fa && fb) {return ta == ALWAYS && tb == ALWAYS;}
+    if (fa) {return ta == ALWAYS;}
+    if (fb) {return tb == ALWAYS;}
+    return false;
+  }
+
+  /// The VAMP module that plans `robot`, found and checked once. nullptr: none is usable (the
+  /// reason is logged once).
+  const VampRobot * vampFor(const RobotCfg & robot)
+  {
+    auto it = vamp_robots_.find(robot.name);
+    if (it == vamp_robots_.end()) {
+      it = vamp_robots_.emplace(robot.name, makeVampRobot(robot)).first;
+      const auto & vr = it->second;
+      if (vr.why.empty()) {
+        RCLCPP_INFO(
+          log_, "vamp: robot %s -> module %s (%zu joints; %zu sphere(s) fixed, %zu sphere "
+          "position(s) of its base and first link; end effector %s)", robot.name.c_str(),
+          vr.planner->name().c_str(), vr.var_index.size(), vr.fixed.size(), vr.anchored.size(),
+          vr.ee->getName().c_str());
+      } else {
+        RCLCPP_WARN(
+          log_, "vamp: robot %s has no usable VAMP module, its free legs go to %s. %s",
+          robot.name.c_str(),
+          spec_.planning.vamp_fallback == "never" ? "nothing (vamp_fallback: never)" : "OMPL",
+          vr.why.c_str());
+      }
+    }
+    return it->second.why.empty() ? &it->second : nullptr;
+  }
+
+  /// Match a compiled module to `robot`'s planning group: the same joints, and an end effector
+  /// that `eefk` puts where MoveIt does (a module generated in another frame or from another
+  /// model -- the dual cell's canonical `ur10e_rail`, a stale URDF -- fails here instead of
+  /// planning in the wrong place).
+  VampRobot makeVampRobot(const RobotCfg & robot) const
+  {
+    VampRobot vr;
+    if (!vb::compiled()) {
+      vr.why = "This build has no VAMP: run tamp_core/vamp_codegen/fetch_vamp_sources.sh and rebuild.";
+      return vr;
+    }
+    const auto * jmg = model_->getJointModelGroup(robot.planning_group);
+    const auto & vars = jmg->getVariableNames();
+    const std::vector<std::string> candidates = robot.vamp_module.empty() ?
+      vb::availableModules() : std::vector<std::string>{robot.vamp_module};
+    std::string reasons;
+    for (const auto & m : candidates) {
+      auto reject = [&](const std::string & w) {reasons += "\n  " + m + ": " + w;};
+      auto p = vb::makePlanner(m);
+      if (!p) {reject("not compiled in"); continue;}
+      const auto names = p->jointNames();
+      if (names.size() != vars.size() ||
+        !std::is_permutation(names.begin(), names.end(), vars.begin()))
+      {
+        reject("its joints are not those of group " + robot.planning_group);
+        continue;
+      }
+      const std::string ee = p->endEffector();
+      if (ee.empty() || !p->hasEefk() || !model_->hasLinkModel(ee)) {
+        reject("its end effector '" + ee + "' is not a link of the MoveIt model");
+        continue;
+      }
+      std::vector<int> idx;
+      std::vector<std::pair<double, double>> range;   // per module joint, within MoveIt's bounds
+      for (const auto & n : names) {
+        idx.push_back(model_->getVariableIndex(n));
+        const auto & b = model_->getVariableBounds(n);
+        const bool revolute = model_->getJointOfVariable(n)->getType() == moveit::core::JointModel::REVOLUTE;
+        double lo = b.position_bounded_ ? b.min_position_ : -M_PI;
+        double hi = b.position_bounded_ ? b.max_position_ : M_PI;
+        if (revolute) {lo = std::max(lo, -M_PI); hi = std::min(hi, M_PI);}
+        range.emplace_back(lo, hi);
+      }
+      std::vector<std::vector<double>> probes;
+      for (int k = 0; k < 6; ++k) {
+        std::vector<double> q(names.size());
+        for (std::size_t i = 0; i < names.size(); ++i) {
+          const double f = k == 0 ? 0.5 : std::fmod(0.5 + 0.618034 * k + 0.414214 * static_cast<double>(i), 1.0);
+          q[i] = range[i].first + f * (range[i].second - range[i].first);
+        }
+        probes.push_back(std::move(q));
+      }
+      moveit::core::RobotState st = homeState();
+      double worst_t = 0.0, worst_r = 0.0;
+      for (const auto & q : probes) {
+        for (std::size_t i = 0; i < q.size(); ++i) {st.setVariablePosition(idx[i], q[i]);}
+        st.update();
+        const Eigen::Isometry3d Tm = st.getGlobalLinkTransform(ee);
+        const auto a = p->eefk(q);
+        Eigen::Matrix4d Mv;
+        for (int k = 0; k < 16; ++k) {Mv.data()[k] = static_cast<double>(a[static_cast<std::size_t>(k)]);}
+        worst_t = std::max(worst_t, (Mv.block<3, 1>(0, 3) - Tm.translation()).norm());
+        const Eigen::Matrix3d dR = Tm.linear().transpose() * Mv.block<3, 3>(0, 0);
+        worst_r = std::max(worst_r, std::acos(std::clamp(0.5 * (dR.trace() - 1.0), -1.0, 1.0)));
+      }
+      if (worst_t > 2e-3 || worst_r > 1e-2) {
+        std::ostringstream w;
+        w << "its end effector is up to " << worst_t * 1000.0 << " mm / " << worst_r
+          << " rad from MoveIt's " << ee << " (another frame, or another model)";
+        reject(w.str());
+        continue;
+      }
+      auto moved = [](const vb::Sphere & a, const vb::Sphere & b) {
+          return std::hypot(a.x - b.x, a.y - b.y, a.z - b.z) > 1e-6;
+        };
+      // fixed: no joint moves them; proximal: only the first joint does
+      const auto s1 = p->spheres(probes[1]);
+      const auto s2 = p->spheres(probes[2]);
+      auto q_same_first = probes[2];
+      q_same_first[0] = probes[1][0];
+      const auto s3 = p->spheres(q_same_first);
+      std::vector<std::size_t> proximal;
+      for (std::size_t i = 0; i < s1.size(); ++i) {
+        const Eigen::Vector4d s(s1[i].x, s1[i].y, s1[i].z, s1[i].r);
+        if (!moved(s1[i], s2[i])) {
+          vr.fixed.push_back(s);
+          vr.anchored.push_back(s);
+        } else if (!moved(s1[i], s3[i])) {
+          proximal.push_back(i);
+        }
+      }
+      constexpr int kSweep = 48;
+      for (int k = 0; k <= kSweep && !proximal.empty(); ++k) {
+        auto q = probes[1];
+        q[0] = range[0].first + (range[0].second - range[0].first) * k / kSweep;
+        const auto s = p->spheres(q);
+        for (const auto i : proximal) {vr.anchored.emplace_back(s[i].x, s[i].y, s[i].z, s[i].r);}
+      }
+      vr.planner = std::move(p);
+      vr.var_index = std::move(idx);
+      vr.ee = model_->getLinkModel(ee);
+      return vr;
+    }
+    vr.why = candidates.empty() ? std::string{"No VAMP robot module is compiled in."} :
+      "No module fits:" + reasons;
+    return vr;
+  }
+
+  /// Point cloud part: the points thinned to one per voxel of half the spacing, then CAPT.
+  VampWorld::Part vampCloud(
+    const std::vector<Eigen::Vector3d> & pts, const std::string & label, float r_point,
+    float r_min, float r_max) const
+  {
+    const double voxel = 0.5 * spec_.planning.vamp_point_spacing;
+    std::set<std::array<long, 3>> seen;
+    VampWorld::Part part;
+    part.label = label;
+    for (const auto & p : pts) {
+      const std::array<long, 3> k{std::lround(p.x() / voxel), std::lround(p.y() / voxel),
+        std::lround(p.z() / voxel)};
+      if (seen.insert(k).second) {part.points.push_back(toPoint(p));}
+    }
+    part.cloud = vb::makeCloud(part.points, r_point, r_min, r_max);
+    return part;
+  }
+
+  /// One shape of an obstacle into `out`: a VAMP primitive when it can stay one, else surface
+  /// points in `points` (less those inside the spheres of `clear`, which a box is carved free
+  /// of). False: a shape that cannot be represented.
+  bool addVampObstacle(
+    const shapes::Shape & shape, const Eigen::Isometry3d & T,
+    const std::vector<Eigen::Vector4d> & clear, const std::string & label, VampWorld & out,
+    std::vector<Eigen::Vector3d> & points, float r_point) const
+  {
+    auto overlapsClear = [&](const Eigen::Vector3d & lo, const Eigen::Vector3d & hi) {
+        const Eigen::Isometry3d Ti = T.inverse();
+        const Eigen::Vector3d c = 0.5 * (lo + hi), h = 0.5 * (hi - lo);
+        for (const auto & s : clear) {
+          if (sphereOverlapsBox(Ti * s.head<3>() - c, s[3], h)) {return true;}
+        }
+        return false;
+      };
+    Eigen::Vector3d lo, hi;
+    switch (shape.type) {
+      case shapes::BOX: {
+          const auto & b = static_cast<const shapes::Box &>(shape);
+          Eigen::Isometry3d Tb = T;
+          Eigen::Vector3d h(0.5 * b.size[0], 0.5 * b.size[1], 0.5 * b.size[2]);
+          const Eigen::Vector3d h0 = h;
+          if (carveBox(Tb, h, clear, 0.1)) {
+            if (!h.isApprox(h0)) {++out.carved;}
+            out.boxes.push_back(toVampBox(Tb, h));
+            out.box_label.push_back(label);
+            return true;
+          }
+          break;
+        }
+      case shapes::CYLINDER: {
+          const auto & c = static_cast<const shapes::Cylinder &>(shape);
+          shapeAabb(shape, lo, hi);
+          if (!overlapsClear(lo, hi)) {
+            out.cylinders.push_back(vb::Cylinder{
+              toPoint(T * Eigen::Vector3d(0, 0, 0.5 * c.length)),
+              toPoint(T * Eigen::Vector3d(0, 0, -0.5 * c.length)), static_cast<float>(c.radius)});
+            out.cylinder_label.push_back(label);
+            return true;
+          }
+          break;
+        }
+      case shapes::SPHERE: {
+          shapeAabb(shape, lo, hi);
+          if (!overlapsClear(lo, hi)) {
+            const Eigen::Vector3d c = T.translation();
+            out.spheres.push_back(vb::Sphere{static_cast<float>(c.x()), static_cast<float>(c.y()),
+              static_cast<float>(c.z()), static_cast<float>(hi.x())});
+            out.sphere_label.push_back(label);
+            return true;
+          }
+          break;
+        }
+      default:
+        break;
+    }
+    std::vector<Eigen::Vector3d> local;
+    if (!surfacePoints(shape, spec_.planning.vamp_point_spacing, local)) {return false;}
+    for (const auto & pl : local) {
+      const Eigen::Vector3d w = T * pl;
+      bool inside = false;
+      for (const auto & s : clear) {
+        if ((w - s.head<3>()).norm() < s[3] + r_point + kClearance) {
+          inside = true;
+          break;
+        }
+      }
+      if (!inside) {points.push_back(w);}
+    }
+    return true;
+  }
+
+  /// The world of one VAMP leg, from its scene and start state, into `world` (labelled) and
+  /// `attached` (end-effector frame). False (and `why`): a shape VAMP cannot represent.
+  bool vampWorld(
+    const planning_scene::PlanningScenePtr & scene, const RobotCfg & robot, const VampRobot & vr,
+    const moveit::core::RobotState & state, VampWorld & world, std::vector<vb::Sphere> & attached,
+    std::string & why)
+  {
+    const auto & P = spec_.planning;
+    const float r_point = vampPointRadius();
+    const float r_min = vr.planner->minRadius(), r_max = vr.planner->maxRadius();
+    const auto & acm = scene->getAllowedCollisionMatrix();
+    const auto & own = robotLinks(robot);
+    auto ignorable = [&](const std::string & name) {
+        if (own.empty()) {return false;}
+        for (const auto * l : own) {
+          if (!acmAllows(acm, name, l->getName())) {return false;}
+        }
+        return true;
+      };
+    auto poseKey = [](std::ostringstream & k, const Eigen::Isometry3d & T) {
+        for (int i = 0; i < 3; ++i) {
+          for (int j = 0; j < 4; ++j) {k << ',' << T(i, j);}
+        }
+      };
+
+    // (1) the other robots and the URDF's static links, cached per configuration of every joint
+    // that moves no link of `robot`
+    std::ostringstream key;
+    key << robot.name << std::fixed << std::setprecision(6);
+    for (std::size_t i = 0; i < model_->getVariableCount(); ++i) {
+      const auto * jm = model_->getJointOfVariable(static_cast<int>(i));
+      if (!matchesAnyPrefix(jm->getChildLinkModel()->getName(), robot.link_prefixes)) {
+        key << ',' << state.getVariablePosition(static_cast<int>(i));
+      }
+    }
+    auto cit = vamp_static_.find(key.str());
+    if (cit == vamp_static_.end()) {
+      const auto t0 = std::chrono::steady_clock::now();
+      if (vamp_static_.size() >= 32) {vamp_static_.clear();}
+      VampWorld st;
+      std::vector<std::string> skip = robot.link_prefixes;
+      std::size_t robots = 0, links = 0;
+      for (const auto & o : spec_.robots) {
+        if (o.name == robot.name) {continue;}
+        const VampRobot * ov = vampFor(o);
+        if (ov == nullptr) {continue;}   // its links are sampled below
+        std::vector<double> q;
+        for (const int i : ov->var_index) {q.push_back(state.getVariablePosition(i));}
+        for (const auto & s : ov->planner->spheres(q)) {
+          st.spheres.push_back(s);
+          st.sphere_label.push_back("robot " + o.name);
+        }
+        skip.insert(skip.end(), o.link_prefixes.begin(), o.link_prefixes.end());
+        ++robots;
+      }
+      std::vector<Eigen::Vector3d> points;
+      for (const auto * lm : model_->getLinkModelsWithCollisionGeometry()) {
+        if (matchesAnyPrefix(lm->getName(), skip) || ignorable(lm->getName())) {continue;}
+        ++links;
+        const auto & shapes = lm->getShapes();
+        for (std::size_t i = 0; i < shapes.size(); ++i) {
+          if (!addVampObstacle(*shapes[i], state.getCollisionBodyTransform(lm, i), vr.anchored,
+            "link " + lm->getName(), st, points, r_point))
+          {
+            why = "link " + lm->getName() + " has a shape VAMP cannot represent";
+            return false;
+          }
+        }
+      }
+      if (!points.empty()) {st.clouds.push_back(vampCloud(points, "links (points)", r_point, r_min, r_max));}
+      RCLCPP_INFO(
+        log_, "vamp: %s's world outside the task: %zu robot(s) as their spheres (%zu), %zu link(s) "
+        "-> %zu box(es) (%zu carved free of its base), %zu cylinder(s), %zu cloud point(s); %.2f s",
+        robot.name.c_str(), robots, st.spheres.size(), links, st.boxes.size(), st.carved,
+        st.cylinders.size(), st.points(),
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+      cit = vamp_static_.emplace(key.str(), std::move(st)).first;
+    }
+    world.append(cit->second);
+
+    // (2) the world objects of this leg's scene, each cached per pose
+    for (const auto & [id, obj] : *scene->getWorld()) {
+      if (ignorable(id)) {continue;}
+      std::ostringstream k;
+      k << robot.name << '|' << id << std::fixed << std::setprecision(6);
+      for (const auto & T : obj->global_shape_poses_) {poseKey(k, T);}
+      auto oit = vamp_objects_.find(k.str());
+      if (oit == vamp_objects_.end()) {
+        if (vamp_objects_.size() >= 4096) {vamp_objects_.clear();}
+        VampWorld ow;
+        std::vector<Eigen::Vector3d> points;
+        for (std::size_t i = 0; i < obj->shapes_.size(); ++i) {
+          if (!addVampObstacle(*obj->shapes_[i], obj->global_shape_poses_[i], vr.fixed,
+            "object " + id, ow, points, r_point))
+          {
+            why = "object " + id + " has a shape VAMP cannot represent";
+            return false;
+          }
+        }
+        if (!points.empty()) {ow.clouds.push_back(vampCloud(points, "object " + id, r_point, r_min, r_max));}
+        oit = vamp_objects_.emplace(k.str(), std::move(ow)).first;
+      }
+      world.append(oit->second);
+    }
+
+    // (3) attached bodies: the robot's own become the carried object, the others' obstacles
+    std::vector<const moveit::core::AttachedBody *> bodies;
+    state.getAttachedBodies(bodies);
+    const Eigen::Isometry3d ee_inv = state.getGlobalLinkTransform(vr.ee).inverse();
+    std::vector<Eigen::Vector3d> points;
+    for (const auto * b : bodies) {
+      const bool mine = matchesAnyPrefix(b->getAttachedLinkName(), robot.link_prefixes);
+      const auto & shapes = b->getShapes();
+      const auto & poses = b->getGlobalCollisionBodyTransforms();
+      for (std::size_t i = 0; i < shapes.size(); ++i) {
+        if (mine) {
+          Eigen::Vector3d lo, hi;
+          if (!shapeAabb(*shapes[i], lo, hi)) {
+            why = "carried object " + b->getName() + " has a shape VAMP cannot represent";
+            return false;
+          }
+          std::vector<Eigen::Vector4d> cover;
+          coverBox(ee_inv * poses[i], lo, hi, P.vamp_attach_cell, r_min, r_max, cover);
+          for (const auto & c : cover) {
+            attached.push_back(vb::Sphere{static_cast<float>(c[0]), static_cast<float>(c[1]),
+              static_cast<float>(c[2]), static_cast<float>(c[3])});
+          }
+        } else if (!addVampObstacle(*shapes[i], poses[i], vr.fixed, "object " + b->getName() +
+          " (held)", world, points, r_point))
+        {
+          why = "object " + b->getName() + " held by another robot has a shape VAMP cannot represent";
+          return false;
+        }
+      }
+    }
+    if (!points.empty()) {world.clouds.push_back(vampCloud(points, "held objects", r_point, r_min, r_max));}
+    return true;
+  }
+
+  float vampPointRadius() const
+  {
+    const auto & P = spec_.planning;
+    return static_cast<float>(P.vamp_point_radius > 0.0 ? P.vamp_point_radius : P.vamp_point_spacing);
+  }
+
+  /// Why `q` is in collision on the spheres: the deepest obstacles, by label.
+  std::string vampDiagnose(
+    const VampRobot & vr, const std::vector<double> & q, const VampWorld & w,
+    const std::vector<vb::Sphere> & attached) const
+  {
+    std::vector<std::pair<Eigen::Vector3d, double>> body;   // robot spheres, then carried ones
+    for (const auto & s : vr.planner->spheres(q)) {body.emplace_back(Eigen::Vector3d(s.x, s.y, s.z), s.r);}
+    const std::size_t n_robot = body.size();
+    if (!attached.empty()) {
+      const auto a = vr.planner->eefk(q);
+      Eigen::Matrix4d M;
+      for (int k = 0; k < 16; ++k) {M.data()[k] = static_cast<double>(a[static_cast<std::size_t>(k)]);}
+      const Eigen::Isometry3d T(M);
+      for (const auto & s : attached) {body.emplace_back(T * Eigen::Vector3d(s.x, s.y, s.z), s.r);}
+    }
+    auto vec = [](const vb::Point & p) {return Eigen::Vector3d(p[0], p[1], p[2]);};
+    std::map<std::string, std::pair<double, std::string>> worst;   // label -> depth, which sphere
+    // (initialised below the touch threshold, so a touch is reported)
+    // a touch counts: VAMP computes in float, and reports one as a contact
+    auto hit = [&](const std::string & label, double depth, std::size_t k) {
+        if (depth < -1e-4) {return;}
+        auto & w2 = worst.try_emplace(label, -1.0, std::string{}).first->second;
+        if (depth > w2.first) {
+          w2 = {depth, k < n_robot ? "robot sphere " + std::to_string(k) : "carried object"};
+        }
+      };
+    const double rp = vampPointRadius();
+    for (std::size_t k = 0; k < body.size(); ++k) {
+      const auto & [c, r] = body[k];
+      for (std::size_t i = 0; i < w.boxes.size(); ++i) {
+        const auto & b = w.boxes[i];
+        Eigen::Vector3d d = c - vec(b.centre), q2;
+        for (int a = 0; a < 3; ++a) {
+          q2[a] = std::clamp(d.dot(vec(b.axes[static_cast<std::size_t>(a)])),
+            -static_cast<double>(b.half[static_cast<std::size_t>(a)]),
+            static_cast<double>(b.half[static_cast<std::size_t>(a)]));
+        }
+        Eigen::Vector3d closest = vec(b.centre);
+        for (int a = 0; a < 3; ++a) {closest += q2[a] * vec(b.axes[static_cast<std::size_t>(a)]);}
+        hit(w.box_label[i], r - (c - closest).norm(), k);
+      }
+      for (std::size_t i = 0; i < w.cylinders.size(); ++i) {
+        const auto & cy = w.cylinders[i];
+        const Eigen::Vector3d a = vec(cy.a), ab = vec(cy.b) - a;
+        const double t = std::clamp((c - a).dot(ab) / std::max(ab.squaredNorm(), 1e-12), 0.0, 1.0);
+        hit(w.cylinder_label[i], r + cy.r - (c - (a + t * ab)).norm(), k);
+      }
+      for (std::size_t i = 0; i < w.spheres.size(); ++i) {
+        const auto & s = w.spheres[i];
+        hit(w.sphere_label[i], r + s.r - (c - Eigen::Vector3d(s.x, s.y, s.z)).norm(), k);
+      }
+      for (const auto & part : w.clouds) {
+        for (const auto & p : part.points) {hit(part.label, r + rp - (c - vec(p)).norm(), k);}
+      }
+    }
+    std::vector<std::pair<double, std::string>> rows;
+    for (const auto & [label, dw] : worst) {
+      std::ostringstream s;
+      s << label << " by " << std::fixed << std::setprecision(1) << dw.first * 1000.0 << " mm ("
+        << dw.second << ")";
+      rows.emplace_back(dw.first, s.str());
+    }
+    std::sort(rows.begin(), rows.end(), [](const auto & a, const auto & b) {return a.first > b.first;});
+    std::string out;
+    for (std::size_t i = 0; i < rows.size() && i < 3; ++i) {out += (i ? "; " : "") + rows[i].second;}
+    return out.empty() ? std::string{"no overlap found by the diagnosis"} : out;
+  }
+
+  /// The free leg `from` -> `to` by VAMP; false sends the caller on to OMPL (`vamp_fallback`).
+  bool planVamp(
+    const planning_scene::PlanningScenePtr & scene, const RobotCfg & robot,
+    const moveit::core::RobotState & from, const moveit::core::RobotState & to, Phase phase,
+    Segment & out)
+  {
+    using clock = std::chrono::steady_clock;
+    const auto t0 = clock::now();
+    ++vamp_legs_;
+    auto fail = [&](const std::string & what, const std::string & detail) {
+        ++vamp_failed_[what];
+        vamp_last_fail_ = what;
+        vamp_s_ += std::chrono::duration<double>(clock::now() - t0).count();
+        recordLeg("vamp", mrct::phaseName(phase), false, t0, what + (detail.empty() ? "" : ": " + detail));
+        return false;
+      };
+    const VampRobot * vr = vampFor(robot);
+    if (vr == nullptr) {return fail("no module for the robot", "");}
+    const auto * jmg = model_->getJointModelGroup(robot.planning_group);
+    std::vector<double> qa, qb;
+    for (const int i : vr->var_index) {
+      qa.push_back(from.getVariablePosition(i));
+      qb.push_back(to.getVariablePosition(i));
+    }
+    std::string why;
+    const auto te = clock::now();
+    VampWorld world;
+    vb::Scene vs;
+    if (!vampWorld(scene, robot, *vr, from, world, vs.attached, why)) {
+      vamp_env_s_ += std::chrono::duration<double>(clock::now() - te).count();
+      return fail("scene not representable", why);
+    }
+    vs.boxes = world.boxes;
+    vs.cylinders = world.cylinders;
+    vs.spheres = world.spheres;
+    for (const auto & part : world.clouds) {if (part.cloud) {vs.clouds.push_back(part.cloud);}}
+    const auto prepared = vb::prepare(vs);
+    vamp_env_s_ += std::chrono::duration<double>(clock::now() - te).count();
+    if (!prepared) {return fail("scene not representable", "VAMP is not compiled in");}
+
+    vb::Settings settings;
+    settings.range = static_cast<float>(spec_.planning.vamp_range);
+    settings.max_iterations = static_cast<std::size_t>(spec_.planning.vamp_max_iterations);
+    settings.max_samples = settings.max_iterations;
+    settings.simplify_iterations = static_cast<std::size_t>(spec_.planning.vamp_simplify_iterations);
+    const auto res = vr->planner->plan(qa, qb, *prepared, settings);
+    vamp_plan_s_ += res.plan_s + res.simplify_s;
+    if (!res.solved) {
+      const bool at_start = res.why.rfind("start", 0) == 0, at_goal = res.why.rfind("goal", 0) == 0;
+      if (at_start || at_goal) {
+        const std::string what = at_start ? "start in collision on the spheres" :
+          "goal in collision on the spheres";
+        return fail(what, vampDiagnose(*vr, at_start ? qa : qb, world, vs.attached));
+      }
+      return fail("no path", res.why);
+    }
+
+    // The path on `from` (the carried object, every joint outside the group), its ends exactly
+    // `from` and `to` (VAMP computes in float).
+    std::vector<double> goal_q;
+    to.copyJointGroupPositions(jmg, goal_q);
+    robot_trajectory::RobotTrajectory rt(model_, jmg);
+    for (std::size_t k = 0; k < res.path.size(); ++k) {
+      moveit::core::RobotState s(from);
+      if (k + 1 == res.path.size()) {
+        s.setJointGroupPositions(jmg, goal_q);
+      } else if (k > 0) {
+        for (std::size_t i = 0; i < vr->var_index.size(); ++i) {
+          s.setVariablePosition(vr->var_index[i], res.path[k][i]);
+        }
+      }
+      s.update();
+      if (!s.satisfiesBounds(jmg, 1e-4)) {
+        return fail("path leaves MoveIt's joint bounds", "waypoint " + std::to_string(k));
+      }
+      s.enforceBounds(jmg);
+      s.update();
+      rt.addSuffixWayPoint(s, 0.0);
+    }
+    if (rt.getWayPointCount() < 2 || !timeParameterise(rt)) {return fail("TOTG failed", "");}
+    if (spec_.planning.vamp_verify) {
+      const auto tv = clock::now();
+      const bool free = retimedFree(scene, robot, from, rt);
+      vamp_verify_s_ += std::chrono::duration<double>(clock::now() - tv).count();
+      if (!free) {
+        return fail("exact check failed", "the re-timed leg collides on the exact geometry (FCL, fine step)");
+      }
+    }
+    ++vamp_used_;
+    vamp_s_ += std::chrono::duration<double>(clock::now() - t0).count();
+    recordLeg("vamp", mrct::phaseName(phase), true, t0);
+    logLegQuality(robot, phase, "vamp", rt);
+    return toSegment(rt, phase, out);
+  }
+
+  /// What VAMP did over the run (nothing when `free_space_planner` is ompl).
+  void logVamp() const
+  {
+    if (spec_.planning.free_space_planner != "vamp") {return;}
+    RCLCPP_INFO(
+      log_, "vamp: %ld of %ld free leg(s) planned by VAMP, %ld sent to OMPL, %ld not (vamp_fallback "
+      "%s); %.2f s in VAMP legs (world %.2f s, plan + simplify %.2f s, exact check %.2f s)",
+      vamp_used_, vamp_legs_, vamp_to_ompl_, vamp_kept_from_ompl_,
+      spec_.planning.vamp_fallback.c_str(), vamp_s_, vamp_env_s_, vamp_plan_s_, vamp_verify_s_);
+    for (const auto & [what, n] : vamp_failed_) {
+      RCLCPP_INFO(log_, "vamp:   %ld leg(s) not planned by VAMP: %s", n, what.c_str());
+    }
   }
 
   /// A8: random shortcuts on an OMPL leg's waypoints, re-timed. False: nothing was shortened
@@ -5435,6 +6416,14 @@ private:
   long probe_legs_{0}, probe_blocked_{0}, ompl_invalid_redrawn_{0};
   double direct_s_{0.0}, shortcut_s_{0.0}, shortcut_len_before_{0.0}, shortcut_len_after_{0.0};
   std::map<std::string, std::vector<const moveit::core::LinkModel *>> robot_links_;
+  // VAMP free-space planner (`planVamp`)
+  std::map<std::string, VampRobot> vamp_robots_;
+  std::map<std::string, VampWorld> vamp_static_;
+  std::map<std::string, VampWorld> vamp_objects_;
+  long vamp_legs_{0}, vamp_used_{0}, vamp_to_ompl_{0}, vamp_kept_from_ompl_{0};
+  std::string vamp_last_fail_;
+  std::map<std::string, long> vamp_failed_;
+  double vamp_s_{0.0}, vamp_env_s_{0.0}, vamp_plan_s_{0.0}, vamp_verify_s_{0.0};
 
   // ---- per-leg profile (log + optional CSV, `leg_log` parameter) ------------------------- //
   // Every IK call, OMPL call, Cartesian interpolation and failure diagnosis of the pair being
@@ -5524,6 +6513,18 @@ int main(int argc, char ** argv)
   int rc = 0;
   try {
     TaskSpec spec = loadTaskSpec(task_file);
+    // `free_space_planner` (launch argument `planner`): ompl | vamp overrides the scene's
+    // `planning.free_space_planner`; empty keeps it.
+    std::string fsp;
+    node->get_parameter_or("free_space_planner", fsp, std::string{});
+    if (!fsp.empty()) {
+      if (fsp != "ompl" && fsp != "vamp") {
+        throw std::runtime_error("free_space_planner must be ompl or vamp, got '" + fsp + "'");
+      }
+      RCLCPP_INFO(node->get_logger(), "free_space_planner:=%s (the scene says %s)", fsp.c_str(),
+        spec.planning.free_space_planner.c_str());
+      spec.planning.free_space_planner = fsp;
+    }
     // Before anything builds a generator (the model loader's solvers, the planning pipeline).
     if (spec.planning.deterministic) {det_rng::enable(static_cast<std::uint32_t>(spec.planning.seed));}
     TrajectoryGenerator gen(node, std::move(spec));

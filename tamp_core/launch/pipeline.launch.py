@@ -276,6 +276,11 @@ def launch_setup(context):
     cell_pref = LaunchConfiguration("cell").perform(context).strip() or "dual"
     task = resolve_task(task_arg or ("tower" if cell_pref == "dual" else "nominal"), cell_pref)
     engine = LaunchConfiguration("engine").perform(context).lower()
+    # Free-space planner of the motion stages (trajectories and refinement transits): empty keeps
+    # the scene's `planning.free_space_planner` (default ompl).
+    planner = LaunchConfiguration("planner").perform(context).strip().lower()
+    if planner not in ("", "ompl", "vamp"):
+        raise RuntimeError(f"planner must be ompl, vamp or empty, got {planner!r}")
     refine = LaunchConfiguration("refine").perform(context).lower() in ("true", "1", "yes")
     # Ablation knobs (ADR-0008 addendum): which test a shortcut is checked against, and how
     # many rungs the ladder has. Defaults are the production configuration.
@@ -361,7 +366,7 @@ def launch_setup(context):
                 moveit_config.robot_description_kinematics,
                 moveit_config.planning_pipelines,
                 moveit_config.joint_limits,
-                {"task_file": task, **extra},
+                {"task_file": task, "free_space_planner": planner, **extra},
             ],
         )
 
@@ -583,7 +588,8 @@ def launch_setup(context):
         # The scene's STL meshes, at the same relative path: the copied YAML resolves
         # `mesh: file:` against ITS folder, so the run must carry them.
         meshes = copy_scene_meshes(task, dest)
-        meta = {"task": os.path.basename(task), "engine": engine, "refined": refine,
+        meta = {"task": os.path.basename(task), "engine": engine,
+                "planner": planner or "scene", "refined": refine,
                 "stage": "seam" if seam_only else "full"}
         if not seam_only:
             meta.update({"policy": "turn-based" if turn_based else "parallel",
@@ -718,6 +724,12 @@ def generate_launch_description():
                 description="CP-SAT workers for both solves (solve.py --workers). 1 makes "
                             "the returned optimum deterministic. Empty: the backend "
                             "default (8)."),
+            DeclareLaunchArgument(
+                "planner", default_value="", choices=["", "ompl", "vamp"],
+                description="Free-space planner of the motion stages (trajectories, refinement "
+                            "transits). vamp: VAMP's RRT-Connect on the sphere model, each leg "
+                            "checked on the exact geometry, OMPL where VAMP fails. ompl: MoveIt/"
+                            "OMPL. Empty: the scene's planning.free_space_planner (default ompl)."),
             DeclareLaunchArgument(
                 "engine", default_value="vamp", choices=["vamp", "fcl"],
                 description="Collision engine. vamp: the SIMD sphere engine (~1 s). "

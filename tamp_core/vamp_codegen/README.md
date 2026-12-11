@@ -5,7 +5,7 @@ UR10e-on-rail (+ Robotiq 2F-85) as a compiled VAMP robot module, so the VAMP μ
 engine (`scripts/vamp_collision_engine.py`) can run on **real cell geometry**
 instead of the Phase-A `ur5` stand-in.
 
-> **Layout (ADR-0012, 2026-10-02).** Only `build_vamp.sh` and this README stay in `tamp_core`. The
+> **Layout (ADR-0012, 2026-10-02).** Only `build_vamp.sh`, `fetch_vamp_sources.sh` (2026-12-11: the pinned VAMP sources the C++ free-space planner of `trajectory_generator` compiles against, see `../README.md`) and this README stay in `tamp_core`. The
 > UR files (`gen_inputs.py`, `sanity_check.py`, `ur10e_rail.hh`, `inputs/`) moved to
 > `dual_robot_cell/vamp_modules/` (`ur10e_rail/`), the torch module to
 > `four_robot_cell/vamp_modules/ur10e_rail_torch/` (`inputs/`), TIAGo's to `tiago_cell/vamp_modules/`.

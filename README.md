@@ -57,6 +57,12 @@ git clone git@github.com:CNR-STIIMA-IRAS/thesis_material_tamp.git
 
 ### 2. Build the ROS packages
 
+Optional, for the VAMP free-space planner (`planner:=vamp`, see [`tamp_core/README.md`](tamp_core/README.md#free-space-planner-ompl-or-vamp)): fetch its sources before building. Without them every leg is planned by OMPL.
+
+```bash
+src/multi_robot_cell/tamp_core/vamp_codegen/fetch_vamp_sources.sh
+```
+
 ```bash
 source /opt/ros/jazzy/setup.bash
 rosdep update

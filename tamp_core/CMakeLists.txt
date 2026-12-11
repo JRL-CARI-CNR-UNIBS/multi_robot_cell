@@ -44,9 +44,121 @@ install(TARGETS resample
 install(DIRECTORY include/ DESTINATION include)
 install(DIRECTORY config launch DESTINATION share/${PROJECT_NAME})
 
+# --- tamp_vamp_bridge: VAMP free-space planning for trajectory_generator ------ #
+# `planning.free_space_planner: vamp` (or `planner:=vamp` on the launch files). A shared library
+# of its own: VAMP needs SIMD flags (-march=native) the rest of the package is not built with,
+# and its symbols are hidden, so its vectorised Eigen/VAMP code never meets the node's. Its
+# interface (include/multi_robot_cell_tamp/vamp_bridge.hpp) carries plain data only.
+#
+# One translation unit per robot module found in the cells (<cell>/vamp_modules/[<m>/]<m>.hh,
+# plus the sibling iiwa_ur_cell's, as vamp_codegen/build_vamp.sh registers them). Without the
+# VAMP sources (vamp_codegen/fetch_vamp_sources.sh) the bridge is a stub with no module, and the
+# generator plans every leg with OMPL.
+option(TAMP_WITH_VAMP "Build the VAMP free-space planner when its sources are present" ON)
+set(TAMP_VAMP_SRC "${CMAKE_CURRENT_SOURCE_DIR}/vamp_codegen/.vamp_src" CACHE PATH
+  "VAMP source tree (vamp_codegen/fetch_vamp_sources.sh)")
+set(TAMP_VAMP_DEPS "${CMAKE_CURRENT_SOURCE_DIR}/vamp_codegen/.vamp_deps" CACHE PATH
+  "VAMP's header-only dependencies, nigh and pdqsort (vamp_codegen/fetch_vamp_sources.sh)")
+set(TAMP_VAMP_ARCH "-march=native" CACHE STRING
+  "SIMD flags of the VAMP bridge (AVX2 or NEON is required by VAMP)")
+set(TAMP_VAMP_MODULES "" CACHE STRING
+  "Robot modules to compile, by header stem (;-separated). Empty: every module found")
+
+set(_vamp_ok FALSE)
+if(TAMP_WITH_VAMP)
+  if(EXISTS "${TAMP_VAMP_SRC}/src/impl/vamp/vector.hh" AND
+     EXISTS "${TAMP_VAMP_DEPS}/nigh/src/nigh/kdtree_batch.hpp" AND
+     EXISTS "${TAMP_VAMP_DEPS}/pdqsort/pdqsort.h")
+    set(_vamp_ok TRUE)
+  else()
+    message(WARNING "VAMP sources not found (${TAMP_VAMP_SRC}, ${TAMP_VAMP_DEPS}): the VAMP "
+      "free-space planner is disabled and every leg is planned with OMPL. Run "
+      "tamp_core/vamp_codegen/fetch_vamp_sources.sh and rebuild to enable it.")
+  endif()
+endif()
+
+if(_vamp_ok)
+  find_package(Eigen3 REQUIRED NO_MODULE)
+  get_filename_component(_repo "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
+  file(GLOB _vamp_headers
+    "${_repo}/*/vamp_modules/*.hh"
+    "${_repo}/*/vamp_modules/*/*.hh"
+    "${_repo}/../iiwa_ur_cell/vamp_modules/*.hh")
+  set(_vamp_sources src/vamp_bridge/environment.cpp)
+  set(_vamp_decls "")
+  set(_vamp_entries "")
+  set(_vamp_names "")
+  foreach(_h IN LISTS _vamp_headers)
+    if(_h MATCHES "/templates/" OR _h MATCHES "/inputs/")
+      continue()
+    endif()
+    get_filename_component(_name "${_h}" NAME_WE)
+    if(TAMP_VAMP_MODULES AND NOT _name IN_LIST TAMP_VAMP_MODULES)
+      continue()
+    endif()
+    file(STRINGS "${_h}" _struct REGEX "struct ${_name}( |$)")
+    if(NOT _struct)
+      message(STATUS "VAMP bridge: ${_h} has no 'struct ${_name}', skipped")
+      continue()
+    endif()
+    if(_name IN_LIST _vamp_names)
+      message(STATUS "VAMP bridge: ${_h}: module ${_name} already registered, skipped")
+      continue()
+    endif()
+    list(APPEND _vamp_names "${_name}")
+    get_filename_component(_hreal "${_h}" REALPATH)
+    set(TAMP_VAMP_MODULE "${_name}")
+    set(TAMP_VAMP_HEADER "${_hreal}")
+    set(_tu "${CMAKE_CURRENT_BINARY_DIR}/vamp_bridge/module_${_name}.cpp")
+    configure_file(src/vamp_bridge/module.cpp.in "${_tu}" @ONLY)
+    # Generated module headers are not ours to warn about.
+    set_source_files_properties("${_tu}" PROPERTIES COMPILE_OPTIONS "-w")
+    list(APPEND _vamp_sources "${_tu}")
+    string(APPEND _vamp_decls "std::unique_ptr<Planner> make_${_name}();\n")
+    string(APPEND _vamp_entries "    {\"${_name}\", &make_${_name}},\n")
+    message(STATUS "VAMP bridge: module ${_name} (${_hreal})")
+  endforeach()
+  set(TAMP_VAMP_DECLS "${_vamp_decls}")
+  set(TAMP_VAMP_ENTRIES "${_vamp_entries}")
+  configure_file(src/vamp_bridge/registry.cpp.in
+    "${CMAKE_CURRENT_BINARY_DIR}/vamp_bridge/registry.cpp" @ONLY)
+  list(APPEND _vamp_sources "${CMAKE_CURRENT_BINARY_DIR}/vamp_bridge/registry.cpp")
+
+  add_library(tamp_vamp_bridge SHARED ${_vamp_sources})
+  separate_arguments(_vamp_arch UNIX_COMMAND "${TAMP_VAMP_ARCH}")
+  target_compile_options(tamp_vamp_bridge PRIVATE ${_vamp_arch} -O3
+    -fvisibility=hidden -fvisibility-inlines-hidden
+    -Wno-pedantic -Wno-ignored-attributes -Wno-unused-parameter -Wno-sign-compare)
+  target_compile_features(tamp_vamp_bridge PUBLIC cxx_std_17)
+  target_include_directories(tamp_vamp_bridge
+    PUBLIC
+      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+      $<INSTALL_INTERFACE:include>
+    PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/vamp_bridge)
+  target_include_directories(tamp_vamp_bridge SYSTEM PRIVATE
+    "${TAMP_VAMP_SRC}/src/impl"
+    "${TAMP_VAMP_DEPS}/nigh/src"
+    "${TAMP_VAMP_DEPS}/pdqsort")
+  target_link_libraries(tamp_vamp_bridge PRIVATE Eigen3::Eigen)
+  list(LENGTH _vamp_names _n)
+  message(STATUS "VAMP bridge: ${_n} robot module(s), flags ${TAMP_VAMP_ARCH}")
+else()
+  add_library(tamp_vamp_bridge SHARED src/vamp_bridge/stub.cpp)
+  target_compile_features(tamp_vamp_bridge PUBLIC cxx_std_17)
+  target_include_directories(tamp_vamp_bridge PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>)
+endif()
+install(TARGETS tamp_vamp_bridge
+  EXPORT export_${PROJECT_NAME}
+  ARCHIVE DESTINATION lib
+  LIBRARY DESTINATION lib
+  RUNTIME DESTINATION bin)
+
 # --- trajectory_generator: the offline motion stage ------------------------- #
 add_executable(trajectory_generator src/trajectory_generator.cpp)
-target_link_libraries(trajectory_generator resample yaml-cpp)
+target_link_libraries(trajectory_generator resample yaml-cpp tamp_vamp_bridge)
 ament_target_dependencies(trajectory_generator
   rclcpp moveit_core moveit_ros_planning moveit_msgs
   geometry_msgs shape_msgs geometric_shapes ament_index_cpp

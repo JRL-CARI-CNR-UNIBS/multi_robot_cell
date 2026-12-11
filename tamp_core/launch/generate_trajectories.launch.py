@@ -57,6 +57,7 @@ def launch_setup(context):
                     "out_file": LaunchConfiguration("out_file").perform(context),
                     "only_pairs": LaunchConfiguration("only_pairs").perform(context),
                     "leg_log": LaunchConfiguration("leg_log").perform(context),
+                    "free_space_planner": LaunchConfiguration("planner").perform(context),
                 },
             ],
         )
@@ -71,6 +72,9 @@ def generate_launch_description():
                                   description="cell whose nominal scene an empty task_file means"),
             DeclareLaunchArgument("only_pairs", default_value="",
                                   description="debug: robot/task,... plans only these (partial artifact)"),
+            DeclareLaunchArgument("planner", default_value="", choices=["", "ompl", "vamp"],
+                                  description="free-space planner; empty: the scene's "
+                                              "planning.free_space_planner (default ompl)"),
             DeclareLaunchArgument("leg_log", default_value="",
                                   description="CSV of every IK / OMPL / Cartesian leg (time, outcome)"),
             DeclareLaunchArgument(

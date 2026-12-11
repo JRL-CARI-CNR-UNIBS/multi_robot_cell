@@ -27,3 +27,6 @@ tamp_core/vamp_codegen/.vamp_backup_*/
 
 # cross-repo: cloned by vcs from dependencies.repos (CNR-STIIMA-IRAS/tiago_cell)
 /tiago_cell/
+
+# VAMP header-only dependencies fetched by vamp_codegen/fetch_vamp_sources.sh
+tamp_core/vamp_codegen/.vamp_deps/
