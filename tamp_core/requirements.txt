@@ -1,0 +1,8 @@
+# Core (required)
+numpy
+ortools          # CP-SAT backend (open-source, no license)
+
+# Optional
+matplotlib       # only for tamp_scheduler.visualization
+imageio-ffmpeg   # bundles a static ffmpeg so --save *.mp4 works (no sudo); .gif needs only matplotlib
+gurobipy         # Gurobi backend; needs a license for non-trivial models

@@ -22,7 +22,7 @@ Commands at the prompt:
 What is written, and why:
 
 * x, y from the gripper. z by default (``--z table``) is NOT the taught height: the scene's
-  ``support_surface`` link (TF) gives the table top and the object sits on it with the scenes'
+  ``support_surface_frame`` (falling back to ``support_surface``) gives the table top and the object sits on it with the scenes'
   2 mm clearance (``z = top + size_z / 2 + 0.002``) -- a hand-held gripper is rarely within a few
   millimetres of the right height, and a box inside the table makes every plan fail.
   ``--z taught`` keeps the measured height (objects on a fixture, stacked levels).
@@ -256,9 +256,9 @@ def main(argv=None) -> int:
     robots = scene.spec["robots"]
     base = scene.spec.get("base_frame", "base_footprint")
     src = (FakeSource(args.fake_ee, args.fake_table_top, base) if args.fake_ee else TfSource(scene))
-    support = scene.spec.get("support_surface")
+    support = scene.spec.get("support_surface_frame") or scene.spec.get("support_surface")
     if args.z == "table" and not support:
-        print("  note: the scene names no support_surface: falling back to --z taught")
+        print("  note: the scene names no support_surface_frame or support_surface: falling back to --z taught")
         args.z = "taught"
     pending: dict[str, tuple[str, dict]] = {}
     print(f"scene {scene.path}: {len(items)} teachable item(s), robots {list(robots)}, frame {base}")

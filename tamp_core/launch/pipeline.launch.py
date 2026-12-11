@@ -39,7 +39,7 @@ The three stages do not share a Python environment, and cannot:
 * stages 1 and 2-fcl are ROS C++ nodes needing the MoveIt robot model;
 * stage 2-vamp runs in ``.venv_vamp``, because ``vamp`` is not (and per ADR-0002 must
   never be) importable from the ROS runtime;
-* stage 3 runs in ``thesis_material_tamp/.venv``, because OR-Tools is not in the ROS
+* stage 3 runs in ``tamp_core/.venv``, because OR-Tools is not in the ROS
   Python and ``tamp_scheduler`` must stay ROS-free.
 
 So the venv stages are ``ExecuteProcess`` with an explicit interpreter rather than
@@ -97,6 +97,7 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from cell_moveit import cell_of_task, description_and_semantic, moveit_config_for, robot_count, scene_path  # noqa: E402
+from cell_registry import get_cell  # noqa: E402
 
 # realpath() resolves the --symlink-install symlink back to the SOURCE tree, so
 # artifacts land next to the package rather than inside install/.
@@ -105,8 +106,8 @@ ARTIFACTS_DIR = os.path.join(PKG_DIR, "artifacts")
 WS_DIR = os.path.dirname(os.path.dirname(os.path.dirname(PKG_DIR)))
 
 VAMP_PYTHON = os.path.join(PKG_DIR, ".venv_vamp", "bin", "python")
-SOLVER_DIR = os.path.join(WS_DIR, "thesis_material_tamp")
-SOLVER_PYTHON = os.path.join(SOLVER_DIR, ".venv", "bin", "python")
+SOLVER_DIR = os.path.join(WS_DIR, "src", "thesis_material_tamp")
+SOLVER_PYTHON = os.path.join(PKG_DIR, ".venv", "bin", "python")
 
 
 def resolve_task(name: str, cell: str = "dual") -> str:
@@ -340,6 +341,7 @@ def launch_setup(context):
     # The cell is the scene's (`cell:` in its YAML, default dual): URDF, SRDF and MoveIt
     # files follow it (launch/cell_moveit.py).
     cell = cell_of_task(task)
+    execution = get_cell(cell).spec.get("execution", {})
     if refine and robot_count(task) > 2:
         raise RuntimeError(
             f"refine:=true needs exactly 2 robots: the commute refinement (ADR-0008, "
@@ -598,15 +600,15 @@ def launch_setup(context):
                                 f"pipeline.launch.py from_pool:={dest}"
                                 + (f" artifacts_dir:={artifacts_dir}"
                                    if artifacts_dir != ARTIFACTS_DIR else "") + "\n")]
-        replay = (f"run:={save_as}" if artifacts_dir == ARTIFACTS_DIR else
+        replay = (f"run:={save_as}" if artifacts_dir == ARTIFACTS_DIR and not execution else
                   f"task_file:={os.path.join(dest, os.path.basename(task))} "
                   f"traj_file:={os.path.join(dest, 'tamp_trajectories.json')} "
                   f"solution_file:={os.path.join(dest, 'tamp_solution.json')} "
                   f"tpg_file:={os.path.join(dest, 'tpg.json')}")
         return [LogInfo(msg=f"  saved as    : {dest}"
                             + (f" (+ {len(meshes)} mesh file(s))" if meshes else "") + "\n"
-                            f"  replay it   : ros2 launch multi_robot_cell_tamp "
-                            f"execute_schedule.launch.py mode:=tpg {replay}\n")]
+                            f"  replay it   : ros2 launch "
+                            f"{execution.get('launch', 'multi_robot_cell_tamp execute_schedule.launch.py mode:=tpg')} {replay}\n")]
 
     def summary():
         if seam_only:
@@ -629,9 +631,10 @@ def launch_setup(context):
                    f"objective: {solver_objective}\n\n"
                    if (turn_based or solver_objective != "makespan") else "")
                 + f"To execute it, with the cell running "
-                f"(ros2 launch multi_robot_cell_bringup start.launch.py):\n"
-                f"  ros2 launch multi_robot_cell_tamp execute_schedule.launch.py \\\n"
-                f"      task_file:={task} solution_file:={final_solution}\n")
+                f"(ros2 launch {execution.get('bringup', 'multi_robot_cell_bringup start.launch.py')}):\n"
+                f"  ros2 launch {execution.get('launch', 'multi_robot_cell_tamp execute_schedule.launch.py')} \\\n"
+                f"      task_file:={task} solution_file:={final_solution} "
+                f"traj_file:={final_traj} tpg_file:={tpg_file}\n")
 
     # (action, stable stage name for stage_times.json, human label for abort messages)
     plan = []
@@ -687,7 +690,7 @@ def generate_launch_description():
             DeclareLaunchArgument(
                 "cell", default_value="dual",
                 description="Cell whose scenes/ a task:= shorthand is looked up in first "
-                            "(dual, fabricator4, tiago); a path is taken as given. The scene's "
+                            "(dual, fabricator4, tiago, iiwa_ur); a path is taken as given. The scene's "
                             "own `cell:` key still selects the robot model."),
             DeclareLaunchArgument(
                 "task", default_value="",

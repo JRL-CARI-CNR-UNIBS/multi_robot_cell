@@ -11,6 +11,7 @@ its MoveIt files (see ``scripts/cell_registry.py``).
 """
 import os
 import sys
+import xml.etree.ElementTree as ET
 
 import yaml
 from launch_ros.substitutions import FindPackageShare  # noqa: F401  (kept for importers)
@@ -52,7 +53,43 @@ def moveit_config_for(cell, context):
         # file (same planner configs, one group entry per robot), as the bringup does.
         with open(ompl) as f:
             cfg.planning_pipelines["ompl"] = yaml.safe_load(f)
+    validate_codegen_kinematics(cell, cfg.robot_description["robot_description"])
     return cfg
+
+
+def validate_codegen_kinematics(cell, urdf_xml):
+    """Fail before planning if a cell's baked VAMP frames differ from MoveIt.
+
+    Opt-in for cells declaring vamp.kinematic_models; fixed gripper joints in
+    the FK models represent q=0 and therefore retain the original joint origin.
+    """
+    c = get_cell(cell)
+    models = (c.spec.get("vamp") or {}).get("kinematic_models", [])
+    if not models:
+        return
+    current = {j.get("name"): j for j in ET.fromstring(urdf_xml).findall("joint")}
+
+    def vector(joint, tag, attribute, default):
+        element = joint.find(tag)
+        return tuple(float(x) for x in (element.get(attribute, default) if element is not None else default).split())
+
+    for model in models:
+        for joint in ET.parse(c.path(model)).getroot().findall("joint"):
+            live = current.get(joint.get("name"))
+            same = live is not None
+            if same:
+                same = all(joint.find(tag).get("link") == live.find(tag).get("link")
+                           for tag in ("parent", "child"))
+                fields = [("origin", "xyz", "0 0 0"), ("origin", "rpy", "0 0 0")]
+                if joint.get("type") != "fixed":
+                    same = same and joint.get("type") == live.get("type")
+                    fields += [("axis", "xyz", "1 0 0"), ("limit", "lower", "0"), ("limit", "upper", "0")]
+                for tag, attribute, default in fields:
+                    a, b = vector(joint, tag, attribute, default), vector(live, tag, attribute, default)
+                    same = same and len(a) == len(b) and all(abs(x-y) < 1e-10 for x, y in zip(a, b))
+            if not same:
+                raise RuntimeError(f"cell '{cell}': stale VAMP kinematics at {joint.get('name')} "
+                                   f"in {model}; regenerate the cell's VAMP modules before planning")
 
 
 def description_and_semantic(cell, context):

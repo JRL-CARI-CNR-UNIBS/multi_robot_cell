@@ -60,9 +60,10 @@ def _narrow_collide(
     is one sphere per side, checked with direct distances and masked by presence
     (``isfinite`` radius) so an absent object never registers. Batched to bound RAM.
     """
-    n = A.centres.shape[1] - 1               # robot sphere count (last slot = object)
-    rA = A.radii[0, :n]                       # robot radii are config-independent
-    rB = B.radii[0, :n]
+    na = A.centres.shape[1] - 1              # each module has its own sphere count
+    nb = B.centres.shape[1] - 1              # last slot = carried object
+    rA = A.radii[0, :na]                     # robot radii are config-independent
+    rB = B.radii[0, :nb]
     rsum2 = (rA[:, None] + rB[None, :]) ** 2  # (n,n)
 
     S = ks.shape[0]
@@ -70,8 +71,8 @@ def _narrow_collide(
     for lo in range(0, S, batch):
         hi = min(lo + batch, S)
         ka, la = ks[lo:hi], ls[lo:hi]
-        ac = A.centres[ka, :n]                # (b,n,3)
-        bc = B.centres[la, :n]
+        ac = A.centres[ka, :na]
+        bc = B.centres[la, :nb]
 
         # robot x robot: squared distances via matmul, compare to (rA+rB)^2.
         a2 = np.einsum("bik,bik->bi", ac, ac)[:, :, None]   # (b,n,1)
@@ -80,14 +81,14 @@ def _narrow_collide(
         coll = (d2 <= rsum2[None, :, :]).any(axis=(1, 2))   # (b,)
 
         # object(A) x robot(B)
-        oa_c, oa_r = A.centres[ka, n], A.radii[ka, n]       # (b,3),(b,)
+        oa_c, oa_r = A.centres[ka, na], A.radii[ka, na]     # (b,3),(b,)
         pa = np.isfinite(oa_r)
         if pa.any():
             d = np.linalg.norm(oa_c[:, None, :] - bc, axis=2)          # (b,n)
             coll |= (d <= (oa_r[:, None] + rB[None, :])).any(axis=1) & pa
 
         # robot(A) x object(B)
-        ob_c, ob_r = B.centres[la, n], B.radii[la, n]
+        ob_c, ob_r = B.centres[la, nb], B.radii[la, nb]
         pb = np.isfinite(ob_r)
         if pb.any():
             d = np.linalg.norm(ob_c[:, None, :] - ac, axis=2)          # (b,n)

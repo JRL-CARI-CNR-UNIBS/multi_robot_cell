@@ -53,7 +53,16 @@ git -C "$SRC" clean --quiet -f -- src/impl/vamp/robots
 # four_robot_cell, tiago_cell, ...); tamp_core ships none.
 REPO="$(dirname "$PKG")"
 headers=()
-for h in "$REPO"/*/vamp_modules/*.hh "$REPO"/*/vamp_modules/*/*.hh; do [ -e "$h" ] && headers+=("$h"); done
+for h in "$REPO"/*/vamp_modules/*.hh "$REPO"/*/vamp_modules/*/*.hh; do
+  [ -e "$h" ] || continue
+  # Codegen templates are inputs for generating robot headers, not robot modules.
+  case "$h" in */vamp_modules/templates/*) continue ;; esac
+  headers+=("$h")
+done
+# The iiwa cell is a sibling repository in the same ROS workspace.
+for h in "$REPO"/../iiwa_ur_cell/vamp_modules/*.hh; do
+  [ -e "$h" ] && headers+=("$h")
+done
 [ -n "$EXTRA_HEADERS" ] && headers+=("$EXTRA_HEADERS"/*.hh)
 modules="$BUILTIN_MODULES"; structs="$BUILTIN_STRUCTS"
 for h in "${headers[@]}"; do

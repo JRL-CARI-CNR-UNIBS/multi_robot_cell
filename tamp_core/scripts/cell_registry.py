@@ -1,7 +1,7 @@
 """Which robot cells exist, and where their files and scenes live.
 
 tamp_core knows no cell by name. A cell is a directory next to ``tamp_core`` (dual_robot_cell,
-four_robot_cell, tiago_cell, ...) that carries a ``cell.yaml`` descriptor: its MoveIt files, its
+four_robot_cell, tiago_cell, ...) or a sibling ROS repository that carries a ``cell.yaml`` descriptor: its MoveIt files, its
 layout, its ``scenes/`` and its VAMP modules (see four_robot_cell/cell.yaml for the schema). The
 scene's top-level ``cell:`` key names one; absent means ``dual``.
 
@@ -72,9 +72,14 @@ class Cell:
 
 def cells() -> Dict[str, Cell]:
     out: Dict[str, Cell] = {}
-    for f in sorted(glob.glob(os.path.join(REPO_DIR, "*", "cell.yaml"))):
+    # Cells can live within multi_robot_cell or in sibling ROS repositories.
+    descriptors = set(glob.glob(os.path.join(REPO_DIR, "*", "cell.yaml")))
+    descriptors.update(glob.glob(os.path.join(os.path.dirname(REPO_DIR), "*", "cell.yaml")))
+    for f in sorted(descriptors):
         with open(f) as fh:
             spec = yaml.safe_load(fh)
+        if spec["name"] in out:
+            raise ValueError(f"duplicate cell {spec['name']!r}: {out[spec['name']].dir} and {f}")
         out[spec["name"]] = Cell(spec["name"], os.path.dirname(f), spec)
     return out
 
@@ -108,6 +113,12 @@ def scene_path(name: str, cell: str = DEFAULT_CELL) -> str:
         return os.path.abspath(name)
     stem = "tamp_task.yaml" if name == "nominal" else f"tamp_task_{name}.yaml"
     known = cells()
+    aliases = known[cell].spec.get("scene_aliases", {}) if cell in known else {}
+    if name in aliases:
+        path = known[cell].path(aliases[name])
+        if not os.path.isfile(path):
+            raise FileNotFoundError(path)
+        return os.path.abspath(path)
     own = known[cell].scenes_dir if cell in known else None
     if own and os.path.isfile(os.path.join(own, stem)):
         return os.path.join(own, stem)
